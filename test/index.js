@@ -1,232 +1,171 @@
+const crypto = require('crypto')
 const fs = require('fs')
-const http = require('http')
+const jsonist = require('jsonist')
 const jwt = require('jsonwebtoken')
 const path = require('path')
-const servertest = require('dg-servertest')
 const tape = require('tape')
-const crypto = require('crypto')
-
-const publicKey = fs.readFileSync(
-  path.join(__dirname, '/rsa-public.pem'),
-  'utf-8'
-)
-const privateKey = fs.readFileSync(
-  path.join(__dirname, '/rsa-private.pem'),
-  'utf-8'
-)
-
 const Authentic = require('../')
 
-const EXPIRED_EMAIL = 'expired@scalehaus.io'
-const EXPIRED_HASH = crypto
-  .createHash('sha256')
-  .update(EXPIRED_EMAIL)
-  .digest('hex')
+const publicKey = fs.readFileSync(path.join(__dirname, 'rsa-public.pem'), 'utf8')
+const privateKey = fs.readFileSync(path.join(__dirname, 'rsa-private.pem'), 'utf8')
+const server = 'https://auth.scalehaus.io'
+const audience = 'https://admin.scalehaus.io'
+const otherApp = 'https://other.scalehaus.io'
+const now = Math.floor(Date.now() / 1000)
+const session = {
+  email: 'chet@scalehaus.io',
+  aud: audience,
+  authMethod: 'google',
+  iat: now - 10,
+  exp: now + 600
+}
 
-let server = null
-let auth = null
+const get = jsonist.get
+const ok = { statusCode: 200 }
+const revokedEmail = 'expired@scalehaus.io'
+const revokedHash = crypto.createHash('sha256').update(revokedEmail).digest('hex')
 
-const payload = { email: 'chet@scalehaus.io', expiresIn: '30d' }
-const token = jwt.sign(payload, privateKey, { algorithm: 'RS256' })
-
-tape('init', function (t) {
-  server = http.createServer(function (req, res) {
-    if (req.url === '/auth/public-key') {
-      return res.end(
-        JSON.stringify({
-          success: true,
-          data: { publicKey }
-        })
-      )
-    }
-
-    if (req.url === '/auth/expired') {
-      return res.end(JSON.stringify({
-        [EXPIRED_HASH]: Math.floor((Date.now() + (60 * 60 * 1000)) / 1000)
-      }))
-    }
-  })
-
-  server.listen(0, function (err) {
-    if (err) return console.error(err)
-    auth = Authentic({
-      server: 'http://localhost:' + this.address().port,
-      checkExpiredList: true
-    })
-    t.end()
-  })
-})
-
-tape('should handle anonymous request', function (t) {
-  const opts = { method: 'GET' }
-  servertest(createService(auth), '/', opts, function (err, res) {
-    t.ifError(err, 'should not error')
-    const data = JSON.parse(res.body)
-    t.equal(data, null, 'should not have authData')
-    t.end()
-  })
-})
-
-tape('should handle bad jwt', function (t) {
-  const opts = {
-    method: 'GET',
-    headers: {
-      Authorization: 'Bearer ' + 'not a jwt'
-    }
+jsonist.get = (url, cb) => {
+  if (url === server + '/auth/public-key') {
+    return setImmediate(cb, null, { data: { publicKey } }, ok)
   }
-  servertest(createService(auth), '/', opts, function (err, res) {
-    t.ifErr(err, 'should not error on bad token')
-
-    const parsed = JSON.parse(res.body.toString())
-    t.deepEqual(
-      parsed,
-      {
-        message: 'jwt malformed',
-        name: 'JsonWebTokenError',
-        statusCode: 401
-      },
-      'should have correct error'
-    )
-    t.end()
-  })
-})
-
-tape('should handle missing token error', function (t) {
-  const opts = {
-    method: 'GET',
-    headers: {
-      Authorization: 'Bearer ' + ''
-    }
+  if (url === server + '/auth/expired') {
+    return setImmediate(cb, null, { [revokedHash]: now }, ok)
   }
-  servertest(createService(auth), '/', opts, function (err, res) {
-    t.ifErr(err, 'should not error on bad token')
+  if (url === server + '/offline/public-key') {
+    return setImmediate(cb, null, { data: { publicKey } }, ok)
+  }
+  if (url === server + '/offline/expired') {
+    return setImmediate(cb, new Error('No expiry data'))
+  }
+  if (url.endsWith('/public-key')) {
+    const statusCode = url.includes('/key-down/') ? 503 : 200
+    return setImmediate(cb, null, { data: { publicKey } }, { statusCode })
+  }
+  if (url.endsWith('/expired')) {
+    const broken = {
+      'api-down': [503, {}],
+      empty: [200, null],
+      array: [200, []],
+      message: [200, { error: 'unavailable' }],
+      invalid: [200, { [revokedHash]: 'bad cutoff' }]
+    }
+    const [statusCode, body] = broken[new URL(url).pathname.split('/')[1]]
+    return setImmediate(cb, null, body, { statusCode })
+  }
+  throw new Error('Unexpected URL: ' + url)
+}
 
-    const parsed = JSON.parse(res.body.toString())
-    t.deepEqual(
-      parsed,
-      {
-        message: 'jwt must be provided',
-        name: 'JsonWebTokenError',
-        statusCode: 401
-      },
-      'should have correct error'
-    )
-    t.end()
-  })
-})
-
-tape("should handle 'TokenExpiredError'", function (t) {
-  const payload = { email: 'chet@scalehaus.io' }
-  const soonToExpireToken = jwt.sign(payload, privateKey, {
+function sign (claims = {}, opts = {}) {
+  const payload = { ...session, ...claims }
+  for (const key of Object.keys(payload)) {
+    if (payload[key] === undefined) delete payload[key]
+  }
+  return jwt.sign(payload, privateKey, {
     algorithm: 'RS256',
-    expiresIn: '1'
+    ...opts
   })
-  const opts = {
-    method: 'GET',
-    headers: {
-      Authorization: 'Bearer ' + soonToExpireToken
-    }
+}
+
+function verify (opts, token, cb) {
+  const auth = Authentic({ server, audience, ...opts })
+  // Request headers must never select the expected audience.
+  const headers = { origin: otherApp, host: new URL(otherApp).host }
+  if (token !== undefined) headers.authorization = 'Bearer ' + token
+  auth({ method: 'GET', headers }, { setHeader () {} }, cb)
+}
+
+tape('requires one canonical HTTPS application origin', t => {
+  for (const invalid of [
+    undefined, null, '', '*', [audience], /scalehaus/, 'https://*.scalehaus.io',
+    'http://admin.scalehaus.io', 'https://user@admin.scalehaus.io',
+    'https://ADMIN.scalehaus.io', audience + ':443', audience + '/',
+    audience + '/login', audience + '?x', audience + '#fragment'
+  ]) {
+    t.throws(() => Authentic({ server, audience: invalid }), /audience/, String(invalid))
   }
-  const serviceInstance = createService(auth)
-  setTimeout(function test () {
-    servertest(serviceInstance, '/', opts, function (err, res) {
-      t.ifErr(err, 'should not error on expired jwt')
-
-      const parsed = JSON.parse(res.body.toString())
-      t.equal(parsed.statusCode, 401, 'status code matches')
-      t.equal(parsed.message, 'jwt expired', 'should have correct message')
-      t.equal(parsed.name, 'TokenExpiredError', 'should have correct name')
-      t.end()
-    })
-  }, 5)
-})
-
-tape("should handle 'NotBeforeError'", function (t) {
-  const nbf = new Date().getTime() + 10000
-  const payload = { email: 'chet@scalehaus.io', nbf }
-  const soonToExpireToken = jwt.sign(payload, privateKey, {
-    algorithm: 'RS256'
-  })
-  const opts = {
-    method: 'GET',
-    headers: {
-      Authorization: 'Bearer ' + soonToExpireToken
-    }
-  }
-  const serviceInstance = createService(auth)
-  setTimeout(function test () {
-    servertest(serviceInstance, '/', opts, function (err, res) {
-      t.ifErr(err, 'should not error on expired jwt')
-
-      const parsed = JSON.parse(res.body.toString())
-      t.equal(parsed.statusCode, 401, 'status code matches')
-      t.equal(parsed.message, 'jwt not active', 'should have correct message')
-      t.equal(parsed.name, 'NotBeforeError', 'should have correct name')
-      t.end()
-    })
-  }, 5)
-})
-
-tape('should handle auth token', function (t) {
-  const opts = {
-    method: 'GET',
-    headers: {
-      Authorization: 'Bearer ' + token
-    }
-  }
-
-  servertest(createService(auth), '/', opts, function (err, res) {
-    t.ifError(err, 'should not error')
-    const data = JSON.parse(res.body)
-
-    t.equal(data.email, 'chet@scalehaus.io', 'should have correct email')
-    t.equal(data.expiresIn, '30d', 'should have correct expiresIn')
-    t.ok(data.iat, 'chet@scalehaus.io', 'should have iat')
-
-    t.end()
-  })
-})
-
-tape(
-  'should reject token with issue time before expiry list time',
-  function (t) {
-    const payload = { email: EXPIRED_EMAIL }
-    const earlyIssuedToken = jwt.sign(payload, privateKey, {
-      algorithm: 'RS256'
-    })
-    const opts = {
-      method: 'GET',
-      headers: {
-        Authorization: 'Bearer ' + earlyIssuedToken
-      }
-    }
-
-    servertest(createService(auth), '/', opts, function (err, res) {
-      t.ifErr(err, 'should not error due to early issue time')
-      const data = JSON.parse(res.body)
-      t.equal(data.statusCode, 401, 'should return 401 Unauthorized')
-      t.equal(data.message, 'jwt expired by remote', 'should have correct error message')
-
-      t.end()
-    })
-  }
-)
-
-tape('cleanup', function (t) {
-  server.close()
+  t.throws(() => Authentic({ server, audience, authMethod: 'typo' }), /authMethod/)
   t.end()
 })
 
-function createService (auth) {
-  return http.createServer(function (req, res) {
-    auth(req, res, function (err, authData) {
-      if (err) {
-        err.stack = undefined
-        res.writeHead(err.statusCode, { 'Content-Type': 'application/json' })
-        return res.end(JSON.stringify(err))
-      }
-      res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify(authData || null))
+tape('no authorization header remains anonymous', t => {
+  verify({}, undefined, (err, data) => {
+    t.ifError(err)
+    t.equal(data, undefined)
+    t.end()
+  })
+})
+
+tape('accepts a matching session with optional Google and expiry checks', t => {
+  verify({ authMethod: 'google', checkExpiredList: true }, sign(), (err, data) => {
+    t.ifError(err)
+    t.deepEqual(data, session)
+    t.end()
+  })
+})
+
+tape('accepts other sign-in methods unless restricted, including on nondefault ports', t => {
+  const aud = audience + ':8443'
+  verify({ audience: aud }, sign({ aud, authMethod: 'password' }), (err, data) => {
+    t.ifError(err)
+    t.equal(data && data.aud, aud)
+    t.end()
+  })
+})
+
+tape('fails closed if the configured expiry list cannot be fetched', t => {
+  verify({ prefix: '/offline', checkExpiredList: true }, sign(), (err, data) => {
+    t.equal(err && err.statusCode, 500)
+    t.equal(data, undefined)
+    t.end()
+  })
+})
+
+for (const prefix of ['/key-down', '/api-down', '/empty', '/array', '/message', '/invalid']) {
+  tape('fails closed on an unusable trust response: ' + prefix, t => {
+    verify({ prefix, checkExpiredList: prefix !== '/key-down' }, sign(), (err, data) => {
+      t.equal(err && err.statusCode, 500)
+      t.equal(data, undefined)
+      t.end()
     })
   })
 }
+
+function rejects (name, token, opts = {}, errorName = 'JsonWebTokenError') {
+  tape('rejects ' + name, t => {
+    verify(opts, token, (err, data) => {
+      t.equal(err && err.statusCode, 401)
+      t.equal(err && err.name, errorName)
+      t.equal(data, undefined)
+      t.end()
+    })
+  })
+}
+
+rejects('malformed token', 'not a jwt')
+rejects('empty bearer token', '')
+rejects('wrong signing algorithm', sign({}, { algorithm: 'RS512' }))
+rejects('expired session', sign({ exp: now - 1 }), {}, 'TokenExpiredError')
+rejects('future activation', sign({ nbf: now + 300 }), {}, 'NotBeforeError')
+rejects('revoked session', sign({ email: revokedEmail }), { checkExpiredList: true }, 'RemoteExpiryError')
+rejects('missing audience', sign({ aud: undefined }))
+rejects('other app even when request origin matches token', sign({ aud: otherApp }))
+rejects('different port', sign({ aud: audience + ':8443' }))
+rejects('noncanonical audience', sign({ aud: audience + '/' }))
+rejects('single-element audience array', sign({ aud: [audience] }))
+rejects('multi-app token', sign({ aud: [audience, otherApp] }))
+rejects('missing authentication method under Google policy', sign({ authMethod: undefined }), { authMethod: 'google' })
+rejects('password session under Google policy', sign({ authMethod: 'password' }), { authMethod: 'google' })
+rejects('missing email', sign({ email: undefined }))
+rejects('nonstring email', sign({ email: [session.email] }))
+rejects('malformed email', sign({ email: 'not an email' }))
+rejects('missing issue time', sign({}, { noTimestamp: true }))
+rejects('future issue time', sign({ iat: now + 100 }))
+rejects('nonpositive issue time', sign({ iat: -10 }))
+rejects('missing expiration', sign({ exp: undefined }))
+rejects('fractional expiration', sign({ exp: now + 60.5 }))
+
+tape('cleanup', t => {
+  jsonist.get = get
+  t.end()
+})

@@ -1,4 +1,3 @@
-const map = require('map-async')
 const jsonist = require('jsonist')
 const Corsify = require('corsify')
 const jwt = require('jsonwebtoken')
@@ -16,7 +15,15 @@ const cors = Corsify({
   'Access-Control-Allow-Headers': 'authorization, accept, content-type'
 })
 
-module.exports = function (opts) {
+module.exports = function (opts = {}) {
+  const { audience, authMethod } = opts
+  if (!isAppOrigin(audience)) {
+    throw new TypeError('Authentic: audience must be one canonical HTTPS origin')
+  }
+  if (authMethod !== undefined && authMethod !== 'google') {
+    throw new TypeError('Authentic: authMethod must be "google" when specified')
+  }
+
   const prefix = opts.prefix || '/auth'
   const pubKeyUrl = opts.server + prefix + '/public-key'
   const expiredUrl = opts.server + prefix + '/expired'
@@ -24,27 +31,30 @@ module.exports = function (opts) {
 
   const cache = createCache({ pubKeyUrl, expiredUrl }, opts.cacheDuration)
 
-  const ops = ['pubKey']
-  if (checkExpiredList) ops.push('expired')
-
   function decode (token, cb) {
-    map(ops, cache.get.bind(cache), function (err, [pubKey, expired]) {
+    cache.get('pubKey', function (err, pubKey) {
       if (err) return cb(err)
       jwt.verify(
         token,
         pubKey,
-        { algorithms: ['RS256'] },
+        { algorithms: ['RS256'], audience },
         function (err, data) {
           if (err) return cb(err)
+          // JWT libraries accept arrays containing the expected audience.
+          // Authentic sessions belong to exactly one app.
+          if (data.aud !== audience || !validSession(data) ||
+              (authMethod && data.authMethod !== authMethod)) {
+            return cb(new jwt.JsonWebTokenError('invalid Authentic session'))
+          }
           if (!checkExpiredList) return cb(null, data)
 
-          if (isTokenExpiredByRemote(expired, data)) {
+          cache.get('expired', function (err, expired) {
+            if (err) return cb(err)
+            if (!isTokenExpiredByRemote(expired, data)) return cb(null, data)
             const error = new CustomError('jwt expired by remote')
             error.name = 'RemoteExpiryError'
             return cb(error)
-          }
-
-          cb(null, data)
+          })
         }
       )
     })
@@ -65,6 +75,22 @@ module.exports = function (opts) {
   return parseRequest
 }
 
+function isAppOrigin (audience) {
+  if (typeof audience !== 'string' || audience.includes('*')) return false
+  try {
+    const url = new URL(audience)
+    return url.protocol === 'https:' && url.origin === audience
+  } catch {
+    return false
+  }
+}
+
+function validSession ({ email, iat, exp }) {
+  return typeof email === 'string' && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) &&
+    Number.isSafeInteger(iat) && iat > 0 && iat <= Math.floor(Date.now() / 1000) &&
+    Number.isSafeInteger(exp) && exp > iat
+}
+
 function createCache (opts, cacheDuration) {
   const pubKeyUrl = opts.pubKeyUrl
   const expiredUrl = opts.expiredUrl
@@ -83,21 +109,31 @@ function createCache (opts, cacheDuration) {
 }
 
 function loadPublicKey (url, cb) {
-  jsonist.get(url, function (err, body) {
+  jsonist.get(url, function (err, body, response) {
     if (err) return cb(err)
 
     const pubKey = ((body || {}).data || {}).publicKey
-    if (!pubKey) return cb(new Error('Could not retrieve public key'))
+    if (response?.statusCode !== 200 || typeof pubKey !== 'string' || !pubKey) {
+      return cb(new Error('Could not retrieve public key'))
+    }
 
     cb(null, pubKey)
   })
 }
 
 function loadExpired (url, cb) {
-  jsonist.get(url, function (err, body) {
+  jsonist.get(url, function (err, body, response) {
     if (err) return cb(err)
+    if (response?.statusCode !== 200 || !body || typeof body !== 'object' ||
+        Array.isArray(body) || !Object.entries(body).every(validCutoff)) {
+      return cb(new Error('Could not retrieve expiry list'))
+    }
     cb(null, body)
   })
+}
+
+function validCutoff ([hash, cutoff]) {
+  return /^[a-f0-9]{64}$/.test(hash) && Number.isSafeInteger(cutoff) && cutoff >= 0
 }
 
 function hashEmail (email) {
@@ -105,7 +141,6 @@ function hashEmail (email) {
 }
 
 function isTokenExpiredByRemote (expired, data) {
-  if (!expired) return false
   const emailHash = hashEmail(data.email)
   return expired[emailHash] > data.iat
 }
