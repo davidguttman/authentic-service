@@ -3,8 +3,8 @@ const Authentic = require('../')
 
 const auth = Authentic({
   server: 'https://auth.scalehaus.io',
-  audience: 'https://admin.scalehaus.io',
-  authMethod: 'google',
+  audience: ['https://app.scalehaus.io', 'https://admin.scalehaus.io'],
+  allowLocalhost: false,
   checkExpiredList: true
 })
 
@@ -18,7 +18,7 @@ http
       }
 
       // Step 2: if we get an email and it's one we like, let them in!
-      if (authData && authData.email.match(/@scalehaus\.io$/)) {
+      if (authData && typeof authData.email === 'string' && authData.email.match(/@scalehaus\.io$/)) {
         res.writeHead(200)
         res.end("You're in!")
 

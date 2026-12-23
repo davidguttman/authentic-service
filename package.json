@@ -1,8 +1,11 @@
 {
   "name": "authentic-service",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "This is the service component of Authentic. This will help decode tokens so that you can authenticate users within a microservice.",
   "main": "index.js",
+  "files": [
+    "index.js"
+  ],
   "scripts": {
     "test": "node test/index.js && standard"
   },

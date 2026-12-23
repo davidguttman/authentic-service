@@ -15,11 +15,9 @@ const cors = Corsify({
   'Access-Control-Allow-Headers': 'authorization, accept, content-type'
 })
 
-module.exports = function (opts = {}) {
-  const { audience, authMethod } = opts
-  if (!isAppOrigin(audience)) {
-    throw new TypeError('Authentic: audience must be one canonical HTTPS origin')
-  }
+module.exports = function (opts) {
+  const { audience, authMethod, allowLocalhost = true } = opts
+  const matchesAudience = createAudienceMatcher(audience, allowLocalhost)
   if (authMethod !== undefined && authMethod !== 'google') {
     throw new TypeError('Authentic: authMethod must be "google" when specified')
   }
@@ -37,13 +35,12 @@ module.exports = function (opts = {}) {
       jwt.verify(
         token,
         pubKey,
-        { algorithms: ['RS256'], audience },
+        { algorithms: ['RS256'] },
         function (err, data) {
           if (err) return cb(err)
-          // JWT libraries accept arrays containing the expected audience.
-          // Authentic sessions belong to exactly one app.
-          if (data.aud !== audience || !validSession(data) ||
-              (authMethod && data.authMethod !== authMethod)) {
+          if ((matchesAudience && !matchesAudience(data.aud)) ||
+              (authMethod && data.authMethod !== authMethod) ||
+              (checkExpiredList && typeof data.email !== 'string')) {
             return cb(new jwt.JsonWebTokenError('invalid Authentic session'))
           }
           if (!checkExpiredList) return cb(null, data)
@@ -75,20 +72,41 @@ module.exports = function (opts = {}) {
   return parseRequest
 }
 
-function isAppOrigin (audience) {
-  if (typeof audience !== 'string' || audience.includes('*')) return false
+function parseOrigin (value) {
+  if (typeof value !== 'string' || value.includes('*')) return
   try {
-    const url = new URL(audience)
-    return url.protocol === 'https:' && url.origin === audience
-  } catch {
-    return false
-  }
+    const url = new URL(value)
+    if ((url.protocol === 'https:' || url.protocol === 'http:') && url.origin === value) return url
+  } catch {}
 }
 
-function validSession ({ email, iat, exp }) {
-  return typeof email === 'string' && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) &&
-    Number.isSafeInteger(iat) && iat > 0 && iat <= Math.floor(Date.now() / 1000) &&
-    Number.isSafeInteger(exp) && exp > iat
+function createAudienceMatcher (audience, allowLocalhost) {
+  if (typeof allowLocalhost !== 'boolean') {
+    throw new TypeError('Authentic: allowLocalhost must be a boolean')
+  }
+  if (audience === undefined) return
+
+  const rules = Array.isArray(audience) ? [...audience] : [audience]
+  if (!rules.length || !rules.every(rule => rule instanceof RegExp || parseOrigin(rule))) {
+    throw new TypeError('Authentic: audience must be a canonical HTTP(S) origin, a RegExp or a nonempty array of either')
+  }
+  // Avoid sharing lastIndex across requests or mutating the caller's patterns.
+  const matches = rules.map(rule => {
+    if (typeof rule === 'string') return value => value === rule
+    const pattern = new RegExp(rule)
+    return value => {
+      pattern.lastIndex = 0
+      return pattern.test(value)
+    }
+  })
+
+  return function (value) {
+    // Multiple frontends may be trusted, but a token has exactly one origin.
+    const url = parseOrigin(value)
+    if (!url) return false
+    if (['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) return allowLocalhost
+    return matches.some(match => match(value))
+  }
 }
 
 function createCache (opts, cacheDuration) {
@@ -113,7 +131,7 @@ function loadPublicKey (url, cb) {
     if (err) return cb(err)
 
     const pubKey = ((body || {}).data || {}).publicKey
-    if (response?.statusCode !== 200 || typeof pubKey !== 'string' || !pubKey) {
+    if (!response || response.statusCode !== 200 || typeof pubKey !== 'string' || !pubKey) {
       return cb(new Error('Could not retrieve public key'))
     }
 
@@ -124,7 +142,7 @@ function loadPublicKey (url, cb) {
 function loadExpired (url, cb) {
   jsonist.get(url, function (err, body, response) {
     if (err) return cb(err)
-    if (response?.statusCode !== 200 || !body || typeof body !== 'object' ||
+    if (!response || response.statusCode !== 200 || !body || typeof body !== 'object' ||
         Array.isArray(body) || !Object.entries(body).every(validCutoff)) {
       return cb(new Error('Could not retrieve expiry list'))
     }

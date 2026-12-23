@@ -69,20 +69,27 @@ function sign (claims = {}, opts = {}) {
 
 function verify (opts, token, cb) {
   const auth = Authentic({ server, audience, ...opts })
+  request(auth, token, cb)
+}
+
+function request (auth, token, cb) {
   // Request headers must never select the expected audience.
   const headers = { origin: otherApp, host: new URL(otherApp).host }
   if (token !== undefined) headers.authorization = 'Bearer ' + token
   auth({ method: 'GET', headers }, { setHeader () {} }, cb)
 }
 
-tape('requires one canonical HTTPS application origin', t => {
+tape('validates all configured origins and options at startup', t => {
   for (const invalid of [
-    undefined, null, '', '*', [audience], /scalehaus/, 'https://*.scalehaus.io',
-    'http://admin.scalehaus.io', 'https://user@admin.scalehaus.io',
+    null, '', '*', [], [audience, null], [[audience]], new Array(1),
+    {}, 42, 'https://*.scalehaus.io', 'ftp://admin.scalehaus.io', 'https://user@admin.scalehaus.io',
     'https://ADMIN.scalehaus.io', audience + ':443', audience + '/',
     audience + '/login', audience + '?x', audience + '#fragment'
   ]) {
     t.throws(() => Authentic({ server, audience: invalid }), /audience/, String(invalid))
+  }
+  for (const invalid of ['false', 0, null]) {
+    t.throws(() => Authentic({ server, audience, allowLocalhost: invalid }), /allowLocalhost/)
   }
   t.throws(() => Authentic({ server, audience, authMethod: 'typo' }), /authMethod/)
   t.end()
@@ -142,6 +149,74 @@ function rejects (name, token, opts = {}, errorName = 'JsonWebTokenError') {
   })
 }
 
+function accepts (name, token, opts) {
+  tape('accepts ' + name, t => {
+    verify(opts, token, (err, data) => {
+      t.ifError(err)
+      t.deepEqual(data, jwt.decode(token))
+      t.end()
+    })
+  })
+}
+
+const legacy = sign({ aud: undefined, authMethod: undefined, exp: undefined, expiresIn: '30d' })
+const unrestricted = { audience: undefined }
+accepts('a 1.0 token without aud or exp', legacy, unrestricted)
+accepts('fractional expiration on a scoped token', sign({ exp: now + 60.5 }), {})
+accepts('a signed audience without imposing new time or email rules', sign({ email: 'chet@internal', exp: undefined }, { noTimestamp: true }), {})
+accepts('a 1.0 token with remote expiry checking', legacy, { ...unrestricted, checkExpiredList: true })
+accepts('a scoped token without an audience policy', sign({ aud: otherApp }), unrestricted)
+accepts('a Google token without aud under method-only policy', sign({ aud: undefined }), { ...unrestricted, authMethod: 'google' })
+rejects('a legacy token under method-only policy', legacy, { ...unrestricted, authMethod: 'google' })
+rejects('a malformed token with default options', 'not a jwt', unrestricted)
+rejects('an expired token with default options', sign({ exp: now - 1 }), unrestricted, 'TokenExpiredError')
+rejects('a revoked token with no audience policy', sign({ email: revokedEmail, aud: undefined }), { ...unrestricted, checkExpiredList: true }, 'RemoteExpiryError')
+
+const preview = 'https://branch-42.preview.scalehaus.io'
+const previews = /^https:\/\/[\w-]+\.preview\.scalehaus\.io$/
+const mixed = { audience: [otherApp, audience, previews] }
+accepts('a second exact origin', sign(), mixed)
+accepts('a preview matching a mixed list', sign({ aud: preview }), mixed)
+accepts('a single regex', sign({ aud: preview }), { audience: previews })
+accepts('a trusted origin when localhost is disabled', sign(), { allowLocalhost: false })
+accepts('an explicitly configured HTTP origin', sign({ aud: 'http://dev.example.com' }), { audience: 'http://dev.example.com' })
+rejects('an unlisted preview', sign({ aud: preview + '.example.com' }), mixed)
+rejects('a missing audience under a permissive regex', sign({ aud: undefined }), { audience: /.*/ })
+rejects('an array of configured audiences', sign({ aud: [audience, otherApp] }), mixed)
+rejects('a path under a permissive regex', sign({ aud: audience + '/login' }), { audience: /.*/ })
+rejects('a custom scheme under a permissive regex', sign({ aud: 'app://localhost' }), { audience: /.*/ })
+
+tape('stateful patterns are deterministic across requests without mutating caller state', t => {
+  const pattern = /^https:\/\/admin\.scalehaus\.io$/gy
+  pattern.lastIndex = 3
+  const auth = Authentic({ server, audience: pattern })
+  const token = sign()
+  request(auth, token, err => {
+    t.ifError(err)
+    request(auth, token, err => {
+      t.ifError(err)
+      t.equal(pattern.lastIndex, 3)
+      t.end()
+    })
+  })
+})
+
+for (const aud of ['http://localhost', 'https://localhost:8443', 'http://127.0.0.1:3000', 'https://[::1]:5173']) {
+  accepts(aud + ' by default', sign({ aud }), {})
+  rejects(aud + ' when disabled despite broad regex', sign({ aud }), { audience: /.*/, allowLocalhost: false })
+}
+for (const aud of ['http://localhost.example.com', 'http://localhost.', 'https://notlocalhost', 'http://127.0.0.2', 'http://127.1', 'http://[::2]', 'http://localhost:3000/cb']) {
+  rejects('localhost lookalike ' + aud, sign({ aud }))
+}
+const local = { aud: 'http://localhost:3000' }
+const otherKey = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey
+rejects('a local token signed by another issuer', jwt.sign({ ...session, ...local }, otherKey, { algorithm: 'RS256' }))
+rejects('a local token even when explicitly matched if disabled', sign(local), { audience: local.aud, allowLocalhost: false })
+rejects('an expired local token', sign({ ...local, exp: now - 1 }), {}, 'TokenExpiredError')
+rejects('a revoked local token', sign({ ...local, email: revokedEmail }), { checkExpiredList: true }, 'RemoteExpiryError')
+rejects('a local password session under Google policy', sign({ ...local, authMethod: 'password' }), { authMethod: 'google' })
+rejects('a local token with a different signing algorithm', sign(local, { algorithm: 'RS512' }))
+
 rejects('malformed token', 'not a jwt')
 rejects('empty bearer token', '')
 rejects('wrong signing algorithm', sign({}, { algorithm: 'RS512' }))
@@ -156,14 +231,7 @@ rejects('single-element audience array', sign({ aud: [audience] }))
 rejects('multi-app token', sign({ aud: [audience, otherApp] }))
 rejects('missing authentication method under Google policy', sign({ authMethod: undefined }), { authMethod: 'google' })
 rejects('password session under Google policy', sign({ authMethod: 'password' }), { authMethod: 'google' })
-rejects('missing email', sign({ email: undefined }))
-rejects('nonstring email', sign({ email: [session.email] }))
-rejects('malformed email', sign({ email: 'not an email' }))
-rejects('missing issue time', sign({}, { noTimestamp: true }))
-rejects('future issue time', sign({ iat: now + 100 }))
-rejects('nonpositive issue time', sign({ iat: -10 }))
-rejects('missing expiration', sign({ exp: undefined }))
-rejects('fractional expiration', sign({ exp: now + 60.5 }))
+rejects('missing email during remote expiry checking', sign({ email: undefined }), { checkExpiredList: true })
 
 tape('cleanup', t => {
   jsonist.get = get
