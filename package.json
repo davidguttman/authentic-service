@@ -1,8 +1,11 @@
 {
   "name": "authentic-service",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "This is the service component of Authentic. This will help decode tokens so that you can authenticate users within a microservice.",
   "main": "index.js",
+  "files": [
+    "index.js"
+  ],
   "scripts": {
     "test": "node test/index.js && standard"
   },
@@ -17,11 +20,9 @@
     "async-cache": "^1.1.0",
     "corsify": "^2.1.0",
     "jsonist": "^2.1.0",
-    "jsonwebtoken": "^7.4.1",
-    "map-async": "^0.1.1"
+    "jsonwebtoken": "^9.0.3"
   },
   "devDependencies": {
-    "dg-servertest": "^1.2.2",
     "standard": "^17.1.0",
     "tape": "^4.6.3"
   },
